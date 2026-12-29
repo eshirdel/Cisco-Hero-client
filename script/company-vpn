@@ -11,8 +11,17 @@ if [[ -L "$script_path" ]]; then
     esac
 fi
 install_dir="$(cd -- "$(/usr/bin/dirname "$script_path")" && pwd -P)"
-prefix="$(cd -- "$install_dir/../.." && pwd -P)"
-keychain="$install_dir/company-vpn-keychain"
+if [[ -x "$install_dir/../../Helpers/company-vpn-keychain" ]]; then
+    keychain="$install_dir/../../Helpers/company-vpn-keychain"
+    if [[ "$(/usr/bin/uname -m)" == arm64 ]]; then
+        prefix=/opt/homebrew
+    else
+        prefix=/usr/local
+    fi
+else
+    keychain="$install_dir/company-vpn-keychain"
+    prefix="$(cd -- "$install_dir/../.." && pwd -P)"
+fi
 client="$prefix/bin/openconnect"
 vpnc_script="$prefix/etc/vpnc/vpnc-script"
 user_id=$(/usr/bin/id -u)

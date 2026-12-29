@@ -211,6 +211,36 @@ enum VPNLink: Equatable, Sendable {
 }
 
 enum VPNCommand {
+    enum Dependency: Equatable, Sendable {
+        case ready, canInstall, noHomebrew
+    }
+
+    private static var brewPrefix: String {
+        #if arch(arm64)
+        "/opt/homebrew"
+        #else
+        "/usr/local"
+        #endif
+    }
+
+    static var dependency: Dependency {
+        let files = FileManager.default
+        if files.isExecutableFile(atPath: "\(brewPrefix)/bin/openconnect"),
+           files.isExecutableFile(atPath: "\(brewPrefix)/etc/vpnc/vpnc-script") {
+            return .ready
+        }
+        return files.isExecutableFile(atPath: "\(brewPrefix)/bin/brew") ? .canInstall : .noHomebrew
+    }
+
+    static func installDependency() throws {
+        guard dependency == .canInstall else { return }
+        let brew = "\(brewPrefix)/bin/brew"
+        let result = try execute(brew, arguments: ["install", "openconnect"])
+        guard result.code == 0, dependency == .ready else {
+            throw AppError("نصب OpenConnect انجام نشد. راهنمای نصب رو باز کن و خطای Homebrew رو بررسی کن.")
+        }
+    }
+
     static func status() -> VPNLink {
         guard let response = try? run("status") else { return .unknown }
         if response.contains("process is running") { return .on }
@@ -220,29 +250,14 @@ enum VPNCommand {
 
     @discardableResult
     static func run(_ action: String) throws -> String {
-        let process = Process()
-        let paths = ["/opt/homebrew/bin/company-vpn", "/usr/local/bin/company-vpn"]
+        let bundled = Bundle.main.resourceURL?.appendingPathComponent("runtime/company-vpn").path
+        let paths = [bundled, "\(brewPrefix)/bin/company-vpn"].compactMap { $0 }
         guard let path = paths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
             throw AppError("فرمان company-vpn روی این مک پیدا نشد.")
         }
-        process.executableURL = URL(fileURLWithPath: path)
-        process.arguments = [action]
-        var environment = ProcessInfo.processInfo.environment
-        environment["COMPANY_VPN_GUI_AUTH"] = "1"
-        process.environment = environment
-        let output = Pipe()
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = output
-        process.standardError = output
-        do {
-            try process.run()
-        } catch {
-            throw AppError("فرمان company-vpn روی این مک پیدا نشد.")
-        }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        let result = String(decoding: data, as: UTF8.self)
-        guard process.terminationStatus == 0 else {
+        let response = try execute(path, arguments: [action])
+        let result = response.output
+        guard response.code == 0 else {
             if result.contains("(-128)") { throw AppError("درخواست تأیید مدیر لغو شد.") }
             if result.contains("Another VPN appears active") {
                 throw AppError("یک VPN دیگه فعاله. اول اون رو قطع کن.")
@@ -260,6 +275,29 @@ enum VPNCommand {
         }
         return result
     }
+
+    private static func execute(_ path: String, arguments: [String]) throws -> (code: Int32, output: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = arguments
+        var environment = ProcessInfo.processInfo.environment
+        environment["COMPANY_VPN_GUI_AUTH"] = "1"
+        environment["PATH"] = "\(brewPrefix)/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        process.environment = environment
+        let output = Pipe()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = output
+        process.standardError = output
+        do {
+            try process.run()
+        } catch {
+            throw AppError("فرمان company-vpn روی این مک پیدا نشد.")
+        }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let result = String(decoding: data, as: UTF8.self)
+        return (process.terminationStatus, result)
+    }
 }
 
 @MainActor
@@ -273,6 +311,9 @@ final class DashboardModel: ObservableObject {
     @Published var credentialError: String?
     @Published var needsSetup = false
     @Published var settingUp = false
+    @Published var loadingCredentials = true
+    @Published var dependency = VPNCommand.dependency
+    @Published var installing = false
 }
 
 @MainActor
@@ -298,7 +339,9 @@ struct Dashboard: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text("اطلاعات ورود")
                     .font(.headline)
-                if model.needsSetup {
+                if model.loadingCredentials && model.credentials == nil {
+                    ProgressView("در حال خواندن Keychain…").controlSize(.small)
+                } else if model.needsSetup {
                     Button("راه‌اندازی اتصال") { model.settingUp = true }
                         .buttonStyle(.borderedProminent)
                 } else {
@@ -347,6 +390,8 @@ struct Dashboard: View {
         }
         .task {
             await loadCredentials()
+        }
+        .task {
             while !Task.isCancelled {
                 await refresh()
                 do { try await Task.sleep(for: .seconds(3)) }
@@ -384,7 +429,20 @@ struct Dashboard: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
-            .disabled(connecting || link == .unknown || (link == .off && model.credentials == nil))
+            .disabled(connecting || link == .unknown || (link == .off && (model.credentials == nil || model.dependency != .ready)))
+
+            if model.dependency != .ready {
+                HStack {
+                    Text(model.installing ? "در حال نصب OpenConnect…" : "OpenConnect نصب نیست.")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if model.dependency == .canInstall && !model.installing {
+                        Button("نصب OpenConnect", action: installDependency)
+                    }
+                    Link("راهنمای نصب", destination: URL(string: "https://github.com/eshirdel/Cisco-Hero-client/blob/main/README.fa.md")!)
+                }
+                .font(.callout)
+            }
         }
     }
 
@@ -441,6 +499,8 @@ struct Dashboard: View {
     }
 
     private func loadCredentials() async {
+        model.loadingCredentials = true
+        defer { model.loadingCredentials = false }
         do {
             let preview = try await Task.detached { try CompanyKeychain.preview() }.value
             model.credentials = preview
@@ -454,8 +514,26 @@ struct Dashboard: View {
 
     private func refresh() async {
         guard !connecting else { return }
+        model.dependency = VPNCommand.dependency
         let state = await Task.detached { VPNCommand.status() }.value
         if !connecting { model.link = state }
+    }
+
+    private func installDependency() {
+        model.installing = true
+        model.feedback = nil
+        Task {
+            do {
+                try await Task.detached(priority: .userInitiated) { try VPNCommand.installDependency() }.value
+                model.feedbackIsError = false
+                model.feedback = "OpenConnect نصب شد."
+            } catch {
+                model.feedbackIsError = true
+                model.feedback = error.localizedDescription
+            }
+            model.dependency = VPNCommand.dependency
+            model.installing = false
+        }
     }
 
     private func toggle() {

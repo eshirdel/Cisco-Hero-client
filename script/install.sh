@@ -38,14 +38,10 @@ stage="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/cisco-hero-install.XXXXXXXX")"
 trap '/bin/rm -rf "$stage"' EXIT
 bundle="$stage/Cisco Hero Client.app"
 dist="$root/dist"
-mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources" "$brew_dir"
-/usr/bin/install -m 755 "$dist/Cisco Hero Client.app/Contents/MacOS/CiscoHeroClient" "$bundle/Contents/MacOS/CiscoHeroClient"
-/usr/bin/install -m 644 "$dist/Cisco Hero Client.app/Contents/Info.plist" "$bundle/Contents/Info.plist"
-/usr/bin/install -m 644 "$dist/Cisco Hero Client.app/Contents/Resources/AppIcon.icns" "$bundle/Contents/Resources/AppIcon.icns"
+mkdir -p "$brew_dir"
+/usr/bin/ditto --noextattr "$dist/Cisco Hero Client.app" "$bundle"
 /usr/bin/xattr -rd com.apple.FinderInfo "$bundle" 2>/dev/null || true
-/usr/bin/codesign --force --sign - "$bundle"
-/usr/bin/xattr -rd com.apple.FinderInfo "$bundle" 2>/dev/null || true
-/usr/bin/codesign --verify --strict "$bundle"
+/usr/bin/codesign --verify --deep --strict "$bundle"
 
 app_files() {
     if [[ -w /Applications ]]; then "$@"; else /usr/bin/sudo "$@"; fi
@@ -54,7 +50,7 @@ app_files() {
 /usr/bin/pkill -x -u "$(/usr/bin/id -u)" CiscoHeroClient 2>/dev/null || true
 /usr/bin/pkill -x -u "$(/usr/bin/id -u)" CompanyVPN 2>/dev/null || true
 if [[ -e "$app" ]]; then app_files /bin/mv "$app" "$stage/Previous.app"; fi
-if ! app_files /bin/mv "$bundle" "$app" || ! /usr/bin/codesign --verify --strict "$app"; then
+if ! app_files /bin/mv "$bundle" "$app" || ! /usr/bin/codesign --verify --deep --strict "$app"; then
     if [[ -e "$app" ]]; then app_files /bin/mv "$app" "$stage/Failed.app"; fi
     if [[ -e "$stage/Previous.app" ]]; then app_files /bin/mv "$stage/Previous.app" "$app"; fi
     exit 1

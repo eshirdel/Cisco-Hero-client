@@ -6,9 +6,19 @@
 
 اپ و فرمان مستقل macOS برای اتصال به VPNهای سازگار با Cisco AnyConnect با استفاده از OpenConnect.
 
-## نصب
+## نصب از DMG
 
-به macOS 14 یا جدیدتر، [Homebrew](https://brew.sh/) و ابزارهای Xcode نیاز داری. برای نصب ابزارهای Xcode دستور `xcode-select --install` رو اجرا کن.
+۱. فایل DMG مک رو از [Releases](https://github.com/eshirdel/Cisco-Hero-client/releases/latest) بگیر و باز کن.
+
+۲. **Cisco Hero Client** رو به **Applications** بکش و نسخهٔ نصب‌شده رو باز کن.
+
+۳. اپ به OpenConnect از [Homebrew](https://brew.sh/) نیاز داره. اگر Homebrew رو داری، از داخل اپ «نصب OpenConnect» رو بزن یا دستور `brew install openconnect` رو اجرا کن.
+
+DMG برای مک‌های Apple silicon و Intel با macOS 14 یا جدیدتر ساخته شده و ابزارهای کمکی اپ رو همراه داره. نسخهٔ منتشرشده امضای محلی داره و Apple اون رو notarize نکرده.
+
+### نصب از سورس یا افزودن فرمان Terminal
+
+Homebrew و ابزارهای Xcode (`xcode-select --install`) رو نصب کن و این دستورها رو اجرا کن:
 
 ```sh
 git clone https://github.com/eshirdel/Cisco-Hero-client.git
