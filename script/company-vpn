@@ -1,0 +1,176 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+script_path="${BASH_SOURCE[0]}"
+if [[ -L "$script_path" ]]; then
+    linked_path=$(/usr/bin/readlink "$script_path")
+    case "$linked_path" in
+        /*) script_path="$linked_path" ;;
+        *) script_path="$(/usr/bin/dirname "$script_path")/$linked_path" ;;
+    esac
+fi
+install_dir="$(cd -- "$(/usr/bin/dirname "$script_path")" && pwd -P)"
+prefix="$(cd -- "$install_dir/../.." && pwd -P)"
+keychain="$install_dir/company-vpn-keychain"
+client="$prefix/bin/openconnect"
+vpnc_script="$prefix/etc/vpnc/vpnc-script"
+user_id=$(/usr/bin/id -u)
+pidfile="/var/run/company-vpn-$user_id.pid"
+lockdir="/tmp/company-vpn-$user_id.lock"
+tempdir=""
+password_writer=""
+gui_auth="${COMPANY_VPN_GUI_AUTH:-0}"
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+cleanup() {
+    if [[ -n "$password_writer" ]]; then
+        kill "$password_writer" 2>/dev/null || true
+        wait "$password_writer" 2>/dev/null || true
+    fi
+    if [[ -n "$tempdir" ]]; then /bin/rm -rf -- "$tempdir"; fi
+    /bin/rmdir -- "$lockdir" 2>/dev/null || true
+}
+
+vpn_pid() {
+    local pid program arguments
+    [[ -f "$pidfile" && ! -L "$pidfile" ]] || return 1
+    [[ "$(/usr/bin/stat -f '%u' "$pidfile")" == 0 ]] || return 1
+    IFS= read -r pid < "$pidfile" || [[ -n "$pid" ]]
+    [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 1 )) || return 1
+    program=$(/bin/ps -p "$pid" -o comm=) || return 1
+    [[ "$program" == */openconnect || "$program" == openconnect ]] || return 1
+    arguments=$(/bin/ps -p "$pid" -o args=) || return 1
+    [[ " $arguments " == *" --pid-file=$pidfile "* ]] || return 1
+    printf '%s\n' "$pid"
+}
+
+route_interface() {
+    /sbin/route -n get "$@" 2>/dev/null | /usr/bin/awk '$1 == "interface:" {print $2; exit}'
+}
+
+stop_admin() {
+    if [[ "$gui_auth" == 1 ]]; then
+        /usr/bin/osascript "$install_dir/authorize.scpt" stop "$1" "$pidfile"
+    else
+        /usr/bin/sudo -v
+        if [[ "$(vpn_pid || true)" == "$1" ]]; then
+            /usr/bin/sudo -n /bin/kill -TERM "$1"
+        fi
+    fi
+}
+
+start_admin() {
+    if [[ "$gui_auth" != 1 ]]; then
+        "$keychain" password | /usr/bin/sudo -n "$client" "$@"
+        return
+    fi
+
+    # The password goes through a private pipe, never through AppleScript arguments.
+    local fifo="$tempdir/password-fifo"
+    /usr/bin/mkfifo -m 600 "$fifo" || return 1
+    ( "$keychain" password > "$fifo" ) &
+    password_writer=$!
+    if /usr/bin/osascript "$install_dir/authorize.scpt" start "$fifo" "$client" "$@"; then
+        local result=0
+        wait "$password_writer" || result=$?
+        password_writer=""
+        return "$result"
+    fi
+    kill "$password_writer" 2>/dev/null || true
+    wait "$password_writer" 2>/dev/null || true
+    password_writer=""
+    return 1
+}
+
+stop_vpn() {
+    local pid
+    if ! pid=$(vpn_pid); then
+        printf 'Company VPN is off.\n'
+        return 0
+    fi
+    if [[ "$(vpn_pid || true)" == "$pid" ]]; then
+        stop_admin "$pid"
+    fi
+    for ((attempt=0; attempt<20; attempt++)); do
+        if ! vpn_pid >/dev/null; then
+            printf 'Company VPN disconnected.\n'
+            return 0
+        fi
+        /bin/sleep 1
+    done
+    die "OpenConnect is still running. Check its status before starting another connection."
+}
+
+start_vpn() {
+    local host old_route first_route second_route ipv6_route
+    if vpn_pid >/dev/null; then
+        printf 'Company VPN is already connected.\n'
+        return 0
+    fi
+    old_route=$(route_interface 1.1.1.1 || true)
+    [[ -n "$old_route" ]] || die "Could not determine the current Internet route."
+    if [[ "$old_route" == utun* ]] || /usr/sbin/scutil --nc list | /usr/bin/grep -E '^[* ]+\(Connected\)' >/dev/null; then
+        die "Another VPN appears active. Disconnect it before starting Company VPN."
+    fi
+
+    if [[ "$gui_auth" != 1 ]]; then /usr/bin/sudo -v; fi
+    tempdir=$(/usr/bin/mktemp -d "/tmp/company-vpn-$user_id.XXXXXXXX")
+    host=$("$keychain" prepare "$tempdir")
+    [[ -n "$host" ]] || die "The Company VPN gateway is missing."
+    local full_tunnel_script="unset CISCO_SPLIT_INC CISCO_SPLIT_EXC CISCO_IPV6_SPLIT_INC CISCO_IPV6_SPLIT_EXC; exec '$vpnc_script'"
+    if ! start_admin \
+        --config="$tempdir/openconnect.conf" \
+        --protocol=anyconnect --non-inter --passwd-on-stdin \
+        --no-external-auth \
+        --background "--pid-file=$pidfile" \
+        "--script=$full_tunnel_script" "$host"; then
+        if vpn_pid >/dev/null; then stop_vpn; fi
+        die "OpenConnect did not complete the connection."
+    fi
+    /bin/rm -rf -- "$tempdir"
+    tempdir=""
+
+    first_route=$(route_interface 1.1.1.1 || true)
+    second_route=$(route_interface 208.67.222.222 || true)
+    ipv6_route=$(route_interface -inet6 2606:4700:4700::1111 || true)
+    if ! vpn_pid >/dev/null || [[ "$first_route" != utun* || "$first_route" == "$old_route" || "$second_route" != "$first_route" ]] ||
+       [[ -n "$ipv6_route" && "$ipv6_route" != "$first_route" ]]; then
+        stop_vpn
+        die "The full-tunnel route check failed. The VPN was stopped rather than leaving a partial tunnel."
+    fi
+    printf 'Company VPN connected. Internet route checks passed on %s.\n' "$first_route"
+}
+
+case "${1:-toggle}" in
+    help|--help|-h)
+        printf 'Usage: company-vpn [on|off|toggle|status|check]\n'
+        exit 0
+        ;;
+    status)
+        if vpn_pid >/dev/null; then printf 'Company VPN process is running.\n'
+        else printf 'Company VPN is off.\n'; fi
+        exit 0
+        ;;
+    check)
+        [[ -x "$client" && -x "$vpnc_script" && -x "$keychain" ]] || die "Company VPN installation is incomplete."
+        "$keychain" check
+        printf 'OpenConnect and its route script are installed.\n'
+        exit 0
+        ;;
+    on|off|toggle) ;;
+    *) die "Usage: company-vpn [on|off|toggle|status|check]" ;;
+esac
+
+[[ "$user_id" != 0 ]] || die "Run company-vpn from your normal account. It requests administrator access when needed."
+[[ -x "$client" && -x "$vpnc_script" && -x "$keychain" ]] || die "Company VPN installation is incomplete."
+/bin/mkdir -m 700 -- "$lockdir" 2>/dev/null || die "Another Company VPN command is in progress."
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+case "${1:-toggle}" in
+    on) start_vpn ;;
+    off) stop_vpn ;;
+    toggle) if vpn_pid >/dev/null; then stop_vpn; else start_vpn; fi ;;
+esac
